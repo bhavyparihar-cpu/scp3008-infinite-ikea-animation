@@ -1,0 +1,4 @@
+final_mix.wav
+__pycache__/
+*.pyc
+.DS_Store

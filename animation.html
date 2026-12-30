@@ -1,0 +1,1047 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>SCP-3008 — The Store Is Now Closed</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; background: #000;
+    width: 720px; height: 1280px; overflow: hidden;
+  }
+  canvas { display: block; width: 720px; height: 1280px; }
+</style>
+</head>
+<body>
+<canvas id="c" width="720" height="1280"></canvas>
+<script>
+const W = 720, H = 1280;
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+
+let SCENES = [];
+let CHUNKS = [];
+let TOTAL_S = 70;
+const AUDIO_OFFSET = 0.22;
+
+const grainCanvas = document.createElement("canvas");
+grainCanvas.width = 180; grainCanvas.height = 320;
+const gctx = grainCanvas.getContext("2d");
+
+function mulberry32(a) {
+  return function() {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(30082026);
+const RAIN = Array.from({ length: 140 }, () => ({
+  x: rng() * (W + 200), y: rng() * H, len: 22 + rng() * 32, spd: 820 + rng() * 520, a: 0.22 + rng() * 0.42
+}));
+const PUDDLES = Array.from({ length: 12 }, () => ({
+  x: 60 + rng() * (W - 120), y: 920 + rng() * 290, ph: rng() * 6.28, r: 16 + rng() * 28
+}));
+const DUST = Array.from({ length: 48 }, () => ({
+  x: rng() * W, y: rng() * H, r: 1 + rng() * 2.6, vx: (rng() - 0.5) * 18, vy: -8 - rng() * 14, ph: rng() * 6.28
+}));
+const BOX_COLORS = ["#C49A6C", "#B08455", "#D4AC7D", "#9B7349", "#28589C", "#E0BE42"];
+const SHELF_ITEMS = Array.from({ length: 240 }, () => ({
+  c: BOX_COLORS[Math.floor(rng() * BOX_COLORS.length)],
+  h: 0.45 + rng() * 0.45, w: 0.55 + rng() * 0.35
+}));
+
+function clamp(v, a = 0, b = 1) { return Math.max(a, Math.min(b, v)); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function easeOutCubic(x) { x = clamp(x); return 1 - Math.pow(1 - x, 3); }
+function easeInOut(x) { x = clamp(x); return x * x * (3 - 2 * x); }
+function easeOutBack(x) {
+  x = clamp(x); const c1 = 1.70158, c3 = c1 + 1;
+  return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+}
+
+// ---------- SHARED CINEMATIC UTILITIES ----------
+function drawVignette(strength = 0.50) {
+  const vg = ctx.createRadialGradient(W / 2, H / 2, W * 0.25, W / 2, H / 2, H * 0.68);
+  vg.addColorStop(0, "rgba(0,0,0,0)");
+  vg.addColorStop(1, `rgba(0,0,0,${strength})`);
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+}
+
+function drawFilmGrain(fi, alpha = 0.04) {
+  const grng = mulberry32(fi * 173 + 7);
+  const img = gctx.createImageData(180, 320);
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const v = (grng() * 255) | 0;
+    d[i] = d[i + 1] = d[i + 2] = v; d[i + 3] = 255;
+  }
+  gctx.putImageData(img, 0, 0);
+  ctx.save(); ctx.globalAlpha = alpha; ctx.globalCompositeOperation = "overlay";
+  ctx.drawImage(grainCanvas, 0, 0, W, H); ctx.restore();
+}
+
+function drawBadge(x, y, w, h, lines, accent = "#F6C927") {
+  ctx.save();
+  ctx.fillStyle = "rgba(8,14,26,0.82)";
+  ctx.strokeStyle = "rgba(255,255,255,0.18)";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, 8); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = accent; ctx.fillRect(x, y + 6, 5, h - 12);
+  lines.forEach(([txt, col, sz], i) => {
+    ctx.fillStyle = col; ctx.font = `bold ${sz || 18}px monospace`;
+    ctx.fillText(txt, x + 18, y + 29 + i * 26);
+  });
+  ctx.restore();
+}
+
+function drawRain(t, density = 1.0, col = "195,220,255") {
+  ctx.save(); ctx.lineCap = "round";
+  const count = Math.min(RAIN.length, Math.floor(RAIN.length * density));
+  for (let i = 0; i < count; i++) {
+    const r = RAIN[i];
+    const rx = ((r.x - t * r.spd * 0.18) % (W + 200) + (W + 200)) % (W + 200) - 80;
+    const ry = ((r.y + t * r.spd) % (H + 80)) - 40;
+    ctx.strokeStyle = `rgba(${col},${r.a})`;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath(); ctx.moveTo(rx, ry); ctx.lineTo(rx - r.len * 0.22, ry + r.len); ctx.stroke();
+  }
+  // Animated puddle ripples on ground
+  for (const pd of PUDDLES) {
+    const rp = ((t * 1.4 + pd.ph) % 1);
+    ctx.strokeStyle = `rgba(${col},${(1 - rp) * 0.35})`;
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.ellipse(pd.x, pd.y, pd.r * rp, pd.r * rp * 0.28, 0, 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// ---------- ARTICULATED 2-BONE HUMAN HERO (walk / idle / sprint / kneel / climb) ----------
+function drawHero(x, y, scale, pose) {
+  /*
+    pose: { mode: "walk"|"stand"|"sprint"|"kneel"|"sit"|"climb", phase, facing (1|-1),
+            headTilt, scarfWave, flashlight (bool), breath }
+  */
+  const f = pose.facing || 1;
+  const ink = "#0D121D";
+  const hoodie = "#2C4E86";
+  const hoodieDark = "#1C3561";
+  const pants = "#222A38";
+  const pack = "#B9854B";
+  const skin = "#ECC6A8";
+  const ph = pose.phase || 0;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale * f, scale);
+  ctx.lineJoin = "round"; ctx.lineCap = "round";
+
+  const limb = (ax, ay, bx, by, w, col) => {
+    ctx.strokeStyle = ink; ctx.lineWidth = w + 5.5;
+    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+    ctx.strokeStyle = col; ctx.lineWidth = w;
+    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+  };
+
+  if (pose.mode === "kneel") {
+    // Exhausted collapse to knees in pouring rain!
+    const br = Math.sin((pose.t || 0) * 5.2) * 3;
+    // Kneeling legs
+    limb(-6, 18, 28, 42, 16, pants); limb(28, 42, -14, 52, 14, pants);
+    limb(-12, 18, 12, 48, 15, "#191F2B");
+    // Backpack hunched
+    ctx.fillStyle = pack; ctx.strokeStyle = ink; ctx.lineWidth = 3.5;
+    ctx.beginPath(); ctx.roundRect(-42, -46 + br, 28, 52, 8); ctx.fill(); ctx.stroke();
+    // Forward leaning torso
+    ctx.fillStyle = hoodie;
+    ctx.beginPath();
+    ctx.moveTo(-18, 20); ctx.lineTo(-10, -48 + br);
+    ctx.lineTo(24, -40 + br); ctx.lineTo(14, 22); ctx.closePath(); ctx.fill(); ctx.stroke();
+    // Arm bracing on ground
+    limb(10, -34 + br, 34, 8, 12, hoodie); limb(34, 8, 42, 48, 10, hoodieDark);
+    // Head bowed gasping
+    ctx.fillStyle = skin;
+    ctx.beginPath(); ctx.arc(16, -64 + br * 1.1, 20, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#2A2422";
+    ctx.beginPath(); ctx.arc(14, -71 + br * 1.1, 20, Math.PI * 0.9, Math.PI * 2.05); ctx.fill();
+    // Cold breath puff
+    if (Math.sin((pose.t || 0) * 5.2) > 0.2) {
+      ctx.fillStyle = "rgba(220,238,255,0.35)";
+      ctx.beginPath(); ctx.ellipse(44, -56, 12, 7, 0.2, 0, Math.PI * 2); ctx.fill();
+    }
+  } else if (pose.mode === "sit") {
+    const br = Math.sin((pose.t || 0) * 2.4) * 2;
+    limb(6, 16, 40, 20, 15, pants); limb(40, 20, 32, 56, 13, pants);
+    ctx.fillStyle = pack; ctx.strokeStyle = ink; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.roundRect(-34, -42 + br, 22, 48, 6); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = hoodie;
+    ctx.beginPath(); ctx.roundRect(-16, -46 + br, 34, 64, 10); ctx.fill(); ctx.stroke();
+    limb(4, -30 + br, 28, -4 + br, 12, hoodie);
+    ctx.fillStyle = skin; ctx.beginPath(); ctx.arc(4, -64 + br, 18, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#2B2220"; ctx.beginPath(); ctx.arc(2, -70 + br, 18, Math.PI, Math.PI * 2); ctx.fill();
+  } else {
+    const isSprint = pose.mode === "sprint";
+    const amp = isSprint ? 0.95 : (pose.mode === "walk" ? 0.45 : 0.04);
+    const lean = isSprint ? 0.34 : (pose.mode === "walk" ? 0.06 : 0);
+    const bob = isSprint ? Math.abs(Math.cos(ph)) * -10 : (pose.mode === "walk" ? Math.abs(Math.cos(ph)) * -4 : 0);
+
+    ctx.translate(0, bob);
+    ctx.rotate(lean);
+
+    // Back leg
+    const l1 = Math.sin(ph) * amp, k1 = Math.max(0.08, Math.cos(ph - 0.5) * amp * 1.15);
+    const lx1 = Math.sin(l1) * 34, ly1 = 22 + Math.cos(l1) * 34;
+    const fx1 = lx1 + Math.sin(l1 - k1) * 34, fy1 = ly1 + Math.cos(l1 - k1) * 34;
+    limb(0, 22, lx1, ly1, 15, "#19202D");
+    limb(lx1, ly1, fx1, fy1, 13, "#19202D");
+
+    // Back arm
+    const a1 = -Math.sin(ph) * amp * 0.95;
+    const ax1 = Math.sin(a1) * 28, ay1 = -34 + Math.cos(a1) * 28;
+    limb(0, -34, ax1, ay1, 12, hoodieDark);
+    limb(ax1, ay1, ax1 + Math.sin(a1 + 0.7) * 26, ay1 + Math.cos(a1 + 0.7) * 26, 10, hoodieDark);
+
+    // Backpack with bouncing strap
+    ctx.fillStyle = pack; ctx.strokeStyle = ink; ctx.lineWidth = 3.5;
+    ctx.beginPath(); ctx.roundRect(-36, -42 + bob * 0.3, 24, 52, 7); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#8C6034"; ctx.fillRect(-34, -22 + bob * 0.3, 20, 6);
+
+    // Torso hoodie
+    const hg = ctx.createLinearGradient(-16, -44, 18, 22);
+    hg.addColorStop(0, "#3D67AB"); hg.addColorStop(1, hoodieDark);
+    ctx.fillStyle = hg; ctx.strokeStyle = ink; ctx.lineWidth = 3.5;
+    ctx.beginPath(); ctx.roundRect(-18, -46, 36, 70, 12); ctx.fill(); ctx.stroke();
+
+    // Fluttering red scarf!
+    const sw = Math.sin((pose.t || 0) * (isSprint ? 18 : 4)) * (isSprint ? 16 : 6);
+    ctx.strokeStyle = "#E63946"; ctx.lineWidth = 9;
+    ctx.beginPath();
+    ctx.moveTo(-2, -46);
+    ctx.quadraticCurveTo(-30, -40 + sw * 0.5, isSprint ? -62 : -36, -28 + sw);
+    ctx.stroke();
+
+    // Front leg
+    const l2 = Math.sin(ph + Math.PI) * amp, k2 = Math.max(0.08, Math.cos(ph + Math.PI - 0.5) * amp * 1.15);
+    const lx2 = Math.sin(l2) * 34, ly2 = 22 + Math.cos(l2) * 34;
+    const fx2 = lx2 + Math.sin(l2 - k2) * 34, fy2 = ly2 + Math.cos(l2 - k2) * 34;
+    limb(0, 22, lx2, ly2, 16, pants);
+    limb(lx2, ly2, fx2, fy2, 14, pants);
+    // Sneakers
+    ctx.fillStyle = "#E5EBF5"; ctx.beginPath(); ctx.ellipse(fx2 + 7, fy2 + 2, 10, 5, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+
+    // Head + hair + expressive dot eye
+    ctx.save();
+    ctx.translate(2, -68); ctx.rotate(pose.headTilt || 0);
+    ctx.fillStyle = skin; ctx.strokeStyle = ink; ctx.lineWidth = 3.5;
+    ctx.beginPath(); ctx.arc(0, 0, 20, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#2A211F";
+    ctx.beginPath(); ctx.arc(-2, -5, 20, Math.PI * 0.85, Math.PI * 2.08); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = ink; ctx.beginPath(); ctx.arc(10, -2, 2.8, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+
+    // Front arm (holds volumetric flashlight cone during sprint chase!)
+    if (pose.flashlight) {
+      const fx = 28, fy = -22;
+      limb(2, -34, fx, fy, 12, hoodie);
+      // Flashlight body
+      ctx.fillStyle = "#2C3546"; ctx.fillRect(fx, fy - 5, 22, 10);
+      // Volumetric sweeping cone beam!
+      const beamG = ctx.createLinearGradient(fx + 20, fy, fx + 390, fy);
+      beamG.addColorStop(0, "rgba(255,248,200,0.48)");
+      beamG.addColorStop(0.55, "rgba(210,235,255,0.16)");
+      beamG.addColorStop(1, "rgba(210,235,255,0)");
+      ctx.fillStyle = beamG;
+      ctx.beginPath();
+      ctx.moveTo(fx + 20, fy - 4);
+      ctx.lineTo(fx + 390, fy - 115 + Math.sin(ph) * 14);
+      ctx.lineTo(fx + 390, fy + 105 + Math.sin(ph) * 14);
+      ctx.lineTo(fx + 20, fy + 4);
+      ctx.closePath(); ctx.fill();
+    } else {
+      const a2 = -Math.sin(ph + Math.PI) * amp * 0.9;
+      const ax2 = Math.sin(a2) * 28, ay2 = -34 + Math.cos(a2) * 28;
+      limb(2, -34, ax2, ay2, 12, hoodie);
+      limb(ax2, ay2, ax2 + Math.sin(a2 + 0.65) * 24, ay2 + Math.cos(a2 + 0.65) * 24, 10, hoodie);
+    }
+  }
+  ctx.restore();
+}
+
+// ---------- ARTICULATED FACELESS SCP-3008-2 STAFF ("EMPLOYEES") ----------
+function drawStaff(x, y, scale, pose) {
+  /*
+    pose: { variant: "tall"|"squat", mode: "walk"|"tilt"|"hunt"|"stand",
+            phase, headTilt, redRim (0..1), facing (1|-1) }
+  */
+  const ink = "#0D1018";
+  const yellow = "#F7C927";
+  const yellowDark = "#C89B10";
+  const blue = "#1E4B94";
+  const skin = "#E6CCB5";
+  const isTall = pose.variant !== "squat";
+  const f = pose.facing || 1;
+  const ph = pose.phase || 0;
+  const rim = pose.redRim || 0;
+
+  const torsoW = isTall ? 38 : 66;
+  const torsoH = isTall ? 92 : 76;
+  const legLen = isTall ? 58 : 34;
+  const armLen = isTall ? 68 : 52; // Unnaturally long arms!
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale * f, scale);
+  ctx.lineJoin = "round"; ctx.lineCap = "round";
+
+  const limb = (ax, ay, bx, by, w, col) => {
+    ctx.strokeStyle = ink; ctx.lineWidth = w + 6;
+    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+    ctx.strokeStyle = col; ctx.lineWidth = w;
+    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+  };
+
+  const isHunt = pose.mode === "hunt";
+  const lean = isHunt ? 0.42 : 0.03;
+  const amp = isHunt ? 0.95 : (pose.mode === "walk" ? 0.34 : 0);
+  ctx.rotate(lean);
+
+  // Legs (blue trousers)
+  for (const [idx, s] of [[0, -1], [1, 1]]) {
+    const a = Math.sin(ph + idx * Math.PI) * amp;
+    const kx = s * 10 + Math.sin(a) * legLen;
+    const ky = 28 + Math.cos(a) * legLen;
+    limb(s * 10, 28, kx, ky, isTall ? 15 : 21, idx === 0 ? "#163870" : blue);
+    limb(kx, ky, kx + Math.sin(a - (isHunt ? 0.65 : 0.1)) * legLen * 0.95, ky + Math.cos(a - (isHunt ? 0.65 : 0.1)) * legLen * 0.95, isTall ? 13 : 19, idx === 0 ? "#163870" : blue);
+  }
+
+  // Torso (yellow polo with blue vertical stripes — part of its skin!)
+  const yg = ctx.createLinearGradient(-torsoW / 2, -torsoH, torsoW / 2, 30);
+  yg.addColorStop(0, "#FFE055"); yg.addColorStop(0.65, yellow); yg.addColorStop(1, yellowDark);
+  ctx.fillStyle = yg; ctx.strokeStyle = ink; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.roundRect(-torsoW / 2, 30 - torsoH, torsoW, torsoH, 10); ctx.fill(); ctx.stroke();
+
+  // Blue retail polo stripes
+  ctx.fillStyle = "#194388";
+  ctx.fillRect(-torsoW / 2 + 6, 30 - torsoH + 4, 7, torsoH - 8);
+  ctx.fillRect(torsoW / 2 - 13, 30 - torsoH + 4, 7, torsoH - 8);
+  if (rim > 0.08) {
+    ctx.strokeStyle = `rgba(255,46,67,${rim * 0.85})`; ctx.lineWidth = 4.5;
+    ctx.strokeRect(-torsoW / 2 - 1, 30 - torsoH - 1, torsoW + 2, torsoH + 2);
+  }
+
+  // Uncanny blank featureless oval head (NO EYES, NO NOSE, NO MOUTH!)
+  ctx.save();
+  ctx.translate(0, 30 - torsoH - 28);
+  ctx.rotate(pose.headTilt || 0);
+  const sg = ctx.createRadialGradient(-8, -8, 4, 0, 0, 30);
+  sg.addColorStop(0, "#F7E2CC"); sg.addColorStop(0.75, skin); sg.addColorStop(1, "#BA9B84");
+  ctx.fillStyle = sg; ctx.strokeStyle = ink; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.ellipse(0, 0, isTall ? 21 : 27, isTall ? 29 : 25, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.restore();
+
+  // Unnaturally LONG arms sweeping near knees (or clawing forward during hunt!)
+  if (isHunt) {
+    limb(torsoW / 2 - 6, 42 - torsoH, torsoW / 2 + 54, 18 - torsoH, 13, yellow);
+    limb(torsoW / 2 + 54, 18 - torsoH, torsoW / 2 + 116, 40 - torsoH + Math.sin(ph * 1.4) * 14, 12, skin);
+    limb(-torsoW / 2 + 6, 42 - torsoH, torsoW / 2 + 44, 52 - torsoH, 12, yellowDark);
+    limb(torsoW / 2 + 44, 52 - torsoH, torsoW / 2 + 98, 66 - torsoH, 11, skin);
+  } else {
+    for (const s of [-1, 1]) {
+      const sw = Math.sin(ph + (s > 0 ? Math.PI : 0)) * amp * 0.6;
+      const hx = s * (torsoW / 2 + 6) + Math.sin(sw) * armLen * 0.4;
+      const hy = 46 - torsoH + armLen;
+      limb(s * (torsoW / 2 - 2), 44 - torsoH, hx, hy, 12, s > 0 ? yellow : yellowDark);
+      limb(hx, hy, hx + s * 4, hy + armLen * 0.68, 10, skin);
+    }
+  }
+  ctx.restore();
+}
+
+// ---------- TRUE 3D ONE-POINT PERSPECTIVE WAREHOUSE CORRIDOR ----------
+function drawInfiniteWarehouse(t, zScroll, blackoutWave, emergencyGlow = 0, showFoodCourt = false) {
+  /*
+    blackoutWave: 0 = all bright daylight fluorescent
+                  0..1 = domino blackout wave rushing from far horizon (z=1) toward camera (z=0)!
+                  1 = pitch dark night except faint red emergency exit glow
+  */
+  const vx = W * 0.50, vy = H * 0.42;
+
+  // Base ambient ceiling/floor gradient shifts with blackout
+  const dark = clamp(blackoutWave);
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  if (dark < 0.99) {
+    bg.addColorStop(0, `rgb(${Math.round(lerp(220, 8, dark))},${Math.round(lerp(232, 11, dark))},${Math.round(lerp(245, 22, dark))})`);
+    bg.addColorStop(0.42, `rgb(${Math.round(lerp(248, 14, dark))},${Math.round(lerp(245, 16, dark))},${Math.round(lerp(232, 30, dark))})`);
+    bg.addColorStop(1, `rgb(${Math.round(lerp(132, 5, dark))},${Math.round(lerp(140, 7, dark))},${Math.round(lerp(152, 16, dark))})`);
+  } else {
+    bg.addColorStop(0, "#05070F"); bg.addColorStop(0.42, "#0B0E1A"); bg.addColorStop(1, "#04060D");
+  }
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+  // Project 3D aisle coordinates -> 2D screen
+  const proj = (wx, wy, wz) => {
+    const s = 480 / Math.max(0.08, wz);
+    return [vx + wx * s, vy + wy * s, s];
+  };
+
+  // Draw receding steel warehouse racks (far to near!)
+  const numBays = 16;
+  const maxZ = 16;
+  for (let i = numBays - 1; i >= 0; i--) {
+    let wz = ((i - (zScroll % 1)) + maxZ) % maxZ;
+    if (wz < 0.35) wz += maxZ;
+    const zNear = Math.max(0.28, wz - 0.85);
+    const fog = clamp(1 - wz / maxZ);
+    const isLit = (wz / maxZ) < (1 - blackoutWave); // Domino wave sweeps from far (1) to near (0)!
+
+    for (const side of [-1, 1]) {
+      const wxIn = side * 0.92;
+      const [x1, yTop1] = proj(wxIn, -1.65, wz);
+      const [, yBot1] = proj(wxIn, 1.25, wz);
+      const [x0, yTop0] = proj(wxIn, -1.65, zNear);
+      const [, yBot0] = proj(wxIn, 1.25, zNear);
+
+      // Rack back panel
+      const lum = isLit ? lerp(0.18, 0.95, fog) : lerp(0.03, 0.14, fog);
+      ctx.fillStyle = isLit
+        ? `rgb(${Math.round(42 * lum)},${Math.round(78 * lum)},${Math.round(135 * lum)})`
+        : `rgb(${Math.round(14 + emergencyGlow * 45 * fog)},${Math.round(16 * (1 - dark * 0.3))},${Math.round(28)})`;
+      ctx.beginPath();
+      ctx.moveTo(x0, yTop0); ctx.lineTo(x1, yTop1); ctx.lineTo(x1, yBot1); ctx.lineTo(x0, yBot0);
+      ctx.closePath(); ctx.fill();
+
+      // Cardboard & flat-pack boxes sitting on 3 shelf tiers!
+      for (let tier = 0; tier < 3; tier++) {
+        const ty = lerp(-1.15, 0.85, tier / 2.2);
+        const [, sy0] = proj(wxIn, ty, zNear);
+        const [, sy1] = proj(wxIn, ty, wz);
+        const [, sy0b] = proj(wxIn, ty + 0.36, zNear);
+        const [, sy1b] = proj(wxIn, ty + 0.36, wz);
+
+        const item = SHELF_ITEMS[(i * 7 + tier * 13 + (side > 0 ? 50 : 0)) % SHELF_ITEMS.length];
+        if (isLit) {
+          ctx.fillStyle = item.c; ctx.globalAlpha = 0.25 + 0.72 * fog;
+          ctx.beginPath();
+          ctx.moveTo(x0, sy0); ctx.lineTo(x1, sy1); ctx.lineTo(x1, sy1b); ctx.lineTo(x0, sy0b);
+          ctx.closePath(); ctx.fill(); ctx.globalAlpha = 1;
+        }
+        // Bright orange industrial steel rack beam!
+        ctx.strokeStyle = isLit ? `rgba(242,118,34,${0.25 + 0.75 * fog})` : `rgba(85,28,28,${0.3 * fog})`;
+        ctx.lineWidth = Math.max(1.2, 5.5 * fog);
+        ctx.beginPath(); ctx.moveTo(x0, sy0b); ctx.lineTo(x1, sy1b); ctx.stroke();
+      }
+
+      // Vertical blue rack pillar
+      ctx.strokeStyle = isLit ? `rgba(28,68,132,${0.3 + 0.7 * fog})` : `rgba(22,26,40,${0.7})`;
+      ctx.lineWidth = Math.max(1.5, 6 * fog);
+      ctx.beginPath(); ctx.moveTo(x0, yTop0); ctx.lineTo(x0, yBot0); ctx.stroke();
+    }
+
+    // Hanging overhead fluorescent light strip!
+    const [lx0, ly0] = proj(-0.52, -1.55, wz);
+    const [lx1] = proj(0.52, -1.55, wz);
+    if (isLit) {
+      ctx.strokeStyle = `rgba(255,252,230,${0.4 + 0.6 * fog})`;
+      ctx.lineWidth = Math.max(2, 11 * fog);
+      ctx.shadowColor = "#FFF2B8"; ctx.shadowBlur = 18 * fog;
+      ctx.beginPath(); ctx.moveTo(lx0, ly0); ctx.lineTo(lx1, ly0); ctx.stroke();
+      ctx.shadowBlur = 0;
+    } else {
+      ctx.strokeStyle = `rgba(40,48,65,${0.55 * fog})`;
+      ctx.lineWidth = Math.max(1.5, 5 * fog);
+      ctx.beginPath(); ctx.moveTo(lx0, ly0); ctx.lineTo(lx1, ly0); ctx.stroke();
+    }
+
+    // Swinging yellow directional overhead arrow sign every 4th bay
+    if (i % 4 === 2 && isLit && fog > 0.15) {
+      const [sx, sy, ss] = proj(0, -1.18, wz);
+      const sw = 0.7 * ss, sh = 0.16 * ss;
+      ctx.fillStyle = `rgba(247,201,39,${fog * 0.92})`;
+      ctx.fillRect(sx - sw / 2, sy - sh / 2, sw, sh);
+      ctx.fillStyle = `rgba(22,62,130,${fog})`;
+      ctx.beginPath();
+      ctx.moveTo(sx - sw * 0.25, sy); ctx.lineTo(sx + sw * 0.18, sy - sh * 0.28); ctx.lineTo(sx + sw * 0.18, sy + sh * 0.28);
+      ctx.closePath(); ctx.fill();
+    }
+  }
+
+  // Polished concrete aisle floor perspective lines
+  ctx.strokeStyle = dark > 0.7 ? "rgba(255,46,67,0.12)" : "rgba(255,255,255,0.22)";
+  ctx.lineWidth = 2;
+  for (const fx of [-0.9, -0.3, 0.3, 0.9]) {
+    const [x0, y0] = proj(fx, 1.25, 0.35);
+    ctx.beginPath(); ctx.moveTo(vx, vy); ctx.lineTo(x0, y0); ctx.stroke();
+  }
+
+  // Optional glowing distant food court sign
+  if (showFoodCourt && dark < 0.3) {
+    ctx.fillStyle = "rgba(255,232,125,0.9)";
+    ctx.beginPath(); ctx.roundRect(vx - 88, vy - 56, 176, 36, 6); ctx.fill();
+    ctx.fillStyle = "#163B7E"; ctx.font = "bold 17px monospace"; ctx.textAlign = "center";
+    ctx.fillText("FOOD COURT ▲", vx, vy - 32);
+    ctx.textAlign = "left";
+  }
+
+  // Atmospheric vanishing-point fog
+  const fg = ctx.createRadialGradient(vx, vy, 8, vx, vy, 230);
+  if (dark > 0.5) {
+    fg.addColorStop(0, `rgba(${Math.round(emergencyGlow * 185)},12,24,0.68)`);
+    fg.addColorStop(1, "rgba(0,0,0,0)");
+  } else {
+    fg.addColorStop(0, "rgba(255,250,230,0.85)");
+    fg.addColorStop(1, "rgba(255,250,230,0)");
+  }
+  ctx.fillStyle = fg; ctx.fillRect(0, 0, W, H);
+}
+
+// ---------- SCENE 1: RAINY ENTRANCE ----------
+function renderS1Entrance(st, dur, t) {
+  const p = clamp(st / dur);
+  // Moody twilight blue-violet rainy sky
+  const sky = ctx.createLinearGradient(0, 0, 0, 620);
+  sky.addColorStop(0, "#0A1428"); sky.addColorStop(0.65, "#1C2E4F"); sky.addColorStop(1, "#304468");
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, 620);
+
+  // Camera slowly pushes straight toward the glowing entrance doors!
+  const z = lerp(1.0, 1.38, easeInOut(p));
+  ctx.save(); ctx.translate(W / 2, 760); ctx.scale(z, z); ctx.translate(-W / 2, -760);
+
+  // Iconic giant blue-and-yellow furniture warehouse facade
+  ctx.fillStyle = "#124292"; ctx.fillRect(0, 290, W, 560);
+  ctx.fillStyle = "#0E3474"; ctx.fillRect(0, 290, W, 24);
+  ctx.fillStyle = "#F7C927"; ctx.fillRect(0, 314, W, 16);
+
+  // Big bold iconic yellow storefront sign banner ("STORE 3008")
+  ctx.fillStyle = "#F7C927";
+  ctx.beginPath(); ctx.roundRect(140, 368, 440, 128, 12); ctx.fill();
+  ctx.fillStyle = "#124292"; ctx.font = "900 54px 'DejaVu Sans', sans-serif"; ctx.textAlign = "center";
+  ctx.fillText("FURNITURE", W / 2, 434);
+  ctx.font = "bold 28px monospace";
+  ctx.fillText("OPEN 24 HRS  •  EXIT", W / 2, 474);
+  ctx.textAlign = "left";
+
+  // Wet dark asphalt parking lot
+  const lot = ctx.createLinearGradient(0, 845, 0, H);
+  lot.addColorStop(0, "#19202F"); lot.addColorStop(1, "#0B0F18");
+  ctx.fillStyle = lot; ctx.fillRect(0, 845, W, H - 845);
+
+  // Sliding automatic glass doors opening warmly!
+  const open = easeOutCubic(clamp((p - 0.18) / 0.35));
+  const dw = 220, dh = 230, dx = (W - dw) / 2, dy = 615;
+  // Blinding warm fluorescent interior glow spilling out!
+  const ig = ctx.createLinearGradient(0, dy, 0, dy + dh + 180);
+  ig.addColorStop(0, "#FFF9D8"); ig.addColorStop(0.55, "#FFE89A"); ig.addColorStop(1, "rgba(255,220,120,0)");
+  ctx.fillStyle = ig;
+  ctx.beginPath(); ctx.moveTo(dx, dy); ctx.lineTo(dx + dw, dy); ctx.lineTo(dx + dw + 140, H); ctx.lineTo(dx - 140, H); ctx.closePath(); ctx.fill();
+
+  // Sliding glass panels
+  ctx.fillStyle = "rgba(130,190,240,0.45)"; ctx.strokeStyle = "#2A364C"; ctx.lineWidth = 4;
+  const slide = open * 92;
+  ctx.fillRect(dx - slide, dy, dw / 2, dh); ctx.strokeRect(dx - slide, dy, dw / 2, dh);
+  ctx.fillRect(dx + dw / 2 + slide, dy, dw / 2, dh); ctx.strokeRect(dx + dw / 2 + slide, dy, dw / 2, dh);
+
+  // Hero walking straight into the warm doorway!
+  const walkP = clamp(p / 0.85);
+  const hx = lerp(175, W / 2, walkP);
+  const hy = lerp(915, 815, walkP);
+  drawHero(hx, hy, lerp(1.55, 0.85, walkP), { mode: "walk", phase: t * 8.5, facing: 1, t });
+  ctx.restore();
+
+  drawRain(t, 1.0);
+  drawBadge(34, 48, 285, 50, [["ITEM #: SCP-3008", "#F7C927", 19]], "#F7C927");
+}
+
+// ---------- SCENE 2: DISAPPEARING EXIT ----------
+function renderS2Vanish(st, dur, t) {
+  const p = clamp(st / dur);
+  const vanish = easeInOut(clamp((p - 0.36) / 0.44));
+
+  // Transition from doorway wall -> infinite shelves replacing it!
+  drawInfiniteWarehouse(t, 0.2 + p * 0.4, 0, 0, false);
+
+  if (vanish < 0.99) {
+    ctx.save(); ctx.globalAlpha = 1 - vanish;
+    // Flickering neon sign + fading sliding doors
+    const flk = (p > 0.3 && Math.sin(t * 58) > 0.25) ? 0.35 : 1.0;
+    ctx.globalAlpha = (1 - vanish) * flk;
+    ctx.fillStyle = "#162A4E"; ctx.fillRect(190, 405, 340, 320);
+    ctx.fillStyle = "#3E9BFF"; ctx.fillRect(210, 425, 300, 290);
+    ctx.fillStyle = "#18D87B"; ctx.fillRect(275, 345, 170, 46);
+    ctx.fillStyle = "#08291A"; ctx.font = "bold 28px monospace"; ctx.textAlign = "center";
+    ctx.fillText("EXIT", W / 2, 378); ctx.textAlign = "left";
+    ctx.restore();
+  }
+
+  // Hero standing bewildered looking back!
+  drawHero(W / 2, 835, 1.85, {
+    mode: "stand", t, facing: p < 0.35 ? 1 : -1,
+    headTilt: p > 0.45 ? -0.14 : Math.sin(t * 2.5) * 0.08
+  });
+
+  if (p > 0.48) {
+    drawBadge(34, 48, 340, 74, [
+      ["EXIT DOOR: MISSING", "#FF5E6C", 19],
+      ["DIMENSION: SCP-3008-1", "#FFD84D", 16]
+    ], "#FF2E43");
+  }
+}
+
+// ---------- SCENE 3: TRUE 3D INFINITE AISLE ----------
+function renderS3Aisle(st, dur, t) {
+  const p = clamp(st / dur);
+  drawInfiniteWarehouse(t, t * 2.6, 0, 0, p > 0.45);
+  // Subtle diagonal golden sunbeams from infinite fluorescent ceiling
+  ctx.fillStyle = "rgba(255,248,200,0.08)";
+  for (let i = 0; i < 3; i++) {
+    const x = 140 + i * 210 + Math.sin(t * 0.8 + i) * 20;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x + 90, 0); ctx.lineTo(x - 120, H); ctx.lineTo(x - 210, H); ctx.closePath(); ctx.fill();
+  }
+  drawBadge(34, 48, 355, 74, [
+    ["LOCATION: SCP-3008-1", "#F7C927", 19],
+    ["PERIMETER: ∞  (NO WALLS)", "#CBE0FF", 17]
+  ], "#F7C927");
+}
+
+// ---------- SCENE 4: DAYTIME FACELESS STAFF ----------
+function renderS4Staff(st, dur, t) {
+  const p = clamp(st / dur);
+  // Warm bright daylight furniture showroom background
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, "#E9EEF5"); bg.addColorStop(0.55, "#CBD5E4"); bg.addColorStop(1, "#7F8FA6");
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+  // Subtle showroom wall stripes & overhead tube fixtures
+  ctx.fillStyle = "#164290"; ctx.fillRect(0, 260, W, 18);
+  ctx.fillStyle = "#F7C927"; ctx.fillRect(0, 278, W, 10);
+  ctx.fillStyle = "#FFFBE0"; ctx.fillRect(90, 80, 200, 18); ctx.fillRect(430, 80, 200, 18);
+
+  // Display sofa & warm lamp
+  ctx.fillStyle = "#3D5B88"; ctx.strokeStyle = "#101828"; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.roundRect(70, 690, 320, 110, 16); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = "#2E466C";
+  ctx.beginPath(); ctx.roundRect(70, 630, 320, 80, 14); ctx.fill(); ctx.stroke();
+  // Tall floor lamp glowing softly
+  ctx.strokeStyle = "#242C3D"; ctx.lineWidth = 7;
+  ctx.beginPath(); ctx.moveTo(465, 810); ctx.lineTo(465, 520); ctx.stroke();
+  ctx.fillStyle = "#FFE694"; ctx.strokeStyle = "#101828"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(428, 528); ctx.lineTo(445, 472); ctx.lineTo(485, 472); ctx.lineTo(502, 528); ctx.closePath(); ctx.fill(); ctx.stroke();
+
+  // Floor line
+  ctx.fillStyle = "#697990"; ctx.fillRect(0, 800, W, H - 800);
+
+  // Two uncanny oddly-proportioned faceless Staff!
+  const stopTall = p > 0.52;
+  const tilt = stopTall ? easeOutCubic((p - 0.52) / 0.25) * 0.68 : 0; // Eerie 40° head tilt right at viewer!
+  const tallX = stopTall ? 355 : lerp(580, 355, p / 0.52);
+  drawStaff(tallX, 555, 1.58, {
+    variant: "tall", mode: stopTall ? "stand" : "walk", phase: t * 3.8, headTilt: tilt, facing: -1
+  });
+  drawStaff(lerp(505, 595, p), 665, 1.25, {
+    variant: "squat", mode: "walk", phase: t * 4.5 + 1.4, headTilt: 0, facing: 1
+  });
+
+  drawBadge(34, 48, 330, 74, [
+    ["ENTITY: SCP-3008-2", "#F7C927", 19],
+    ["STATE: PASSIVE (DAY)", "#34E5B8", 17]
+  ], "#F7C927");
+}
+
+// ---------- SCENE 5: SURVIVOR PALLET FORT ----------
+function renderS5Fort(st, dur, t) {
+  const p = clamp(st / dur);
+  // Warm twilight-evening warehouse interior fading darker toward 10:00 PM
+  const dk = p * 0.55;
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, `rgb(${Math.round(lerp(42,10,dk))},${Math.round(lerp(52,14,dk))},${Math.round(lerp(74,26,dk))})`);
+  bg.addColorStop(1, `rgb(${Math.round(lerp(24,6,dk))},${Math.round(lerp(28,8,dk))},${Math.round(lerp(40,14,dk))})`);
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+  // Towering pallet fortress walls
+  ctx.fillStyle = "#5E3F24"; ctx.strokeStyle = "#1E140B"; ctx.lineWidth = 4;
+  for (let row = 0; row < 5; row++) {
+    ctx.fillRect(35, 420 + row * 92, 110, 76); ctx.strokeRect(35, 420 + row * 92, 110, 76);
+    ctx.fillRect(575, 420 + row * 92, 110, 76); ctx.strokeRect(575, 420 + row * 92, 110, 76);
+  }
+
+  // Hanging warm fairy lights string
+  ctx.strokeStyle = "#2A241E"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(80, 385); ctx.quadraticCurveTo(W / 2, 470, W - 80, 385); ctx.stroke();
+  for (let i = 1; i <= 9; i++) {
+    const u = i / 10;
+    const fx = lerp(80, W - 80, u), fy = 385 + Math.sin(u * Math.PI) * 44;
+    ctx.fillStyle = "#FFD670"; ctx.shadowColor = "#FFAE38"; ctx.shadowBlur = 16;
+    ctx.beginPath(); ctx.arc(fx, fy + 6, 6, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.shadowBlur = 0;
+
+  // Flickering warm camping lantern casting pulsing golden glow!
+  const flk = 0.85 + 0.15 * Math.sin(t * 17) * Math.cos(t * 11);
+  const lg = ctx.createRadialGradient(W / 2, 745, 16, W / 2, 745, 340 * flk);
+  lg.addColorStop(0, "rgba(255,190,82,0.52)");
+  lg.addColorStop(0.55, "rgba(255,120,40,0.16)");
+  lg.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = lg; ctx.fillRect(0, 0, W, H);
+
+  // Mattress floor + 2 huddled survivors + hero!
+  ctx.fillStyle = "#3E5270"; ctx.strokeStyle = "#0F1624"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.roundRect(140, 815, 440, 58, 12); ctx.fill(); ctx.stroke();
+  drawHero(235, 765, 1.32, { mode: "sit", t, facing: 1 });
+  drawHero(485, 765, 1.25, { mode: "sit", t: t + 1.5, facing: -1 });
+  // Lantern on crate
+  ctx.fillStyle = "#FFE588"; ctx.strokeStyle = "#1E140B"; ctx.lineWidth = 3;
+  ctx.fillRect(W / 2 - 14, 758, 28, 36); ctx.strokeRect(W / 2 - 14, 758, 28, 36);
+
+  // Ticking survival clock toward 10:00 PM!
+  const sec = 54 + Math.min(6, Math.floor(p * 6.9));
+  const clk = sec >= 60 ? "10:00:00 PM" : `09:59:${sec.toString().padStart(2, "0")} PM`;
+  drawBadge(W / 2 - 150, 56, 300, 74, [
+    ["DAY 47  //  CAMP-04", "#CBE0FF", 16],
+    [clk, sec >= 60 ? "#FF3B4E" : "#FFD84D", 25]
+  ], sec >= 60 ? "#FF2E43" : "#FFD84D");
+}
+
+// ---------- SCENE 6: DOMINO BLACKOUT + ECHOING PA ANNOUNCEMENT ----------
+function renderS6LightsOut(st, dur, t) {
+  const p = clamp(st / dur);
+  // Rapid domino blackout rushes from horizon (0) to pitch black (1)
+  const wave = easeInOut(clamp((p - 0.08) / 0.48));
+  const emGlow = wave > 0.5 ? (0.4 + 0.6 * (0.5 + 0.5 * Math.sin(t * 9))) : 0;
+  drawInfiniteWarehouse(t, 0.5 + t * 0.35, wave, emGlow, false);
+
+  // Soundwave ripples radiating from ceiling PA speaker after blackout hits!
+  if (wave > 0.65) {
+    const sp = (p - 0.4) / 0.6;
+    const scx = W / 2, scy = 260;
+    // PA speaker housing
+    ctx.fillStyle = "#1B2230"; ctx.strokeStyle = "#FF2E43"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.roundRect(scx - 62, scy - 28, 124, 56, 8); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#FF4757";
+    for (let gx = -42; gx <= 42; gx += 12) ctx.fillRect(scx + gx - 2, scy - 16, 4, 32);
+
+    for (let k = 0; k < 4; k++) {
+      const rp = (sp * 2.1 - k * 0.28) % 1.2;
+      if (rp > 0) {
+        ctx.strokeStyle = `rgba(255,60,78,${(1 - rp / 1.2) * 0.72})`;
+        ctx.lineWidth = 5 * (1 - rp / 1.2) + 2;
+        ctx.beginPath(); ctx.arc(scx, scy, 68 + rp * 420, 0, Math.PI * 2); ctx.stroke();
+      }
+    }
+
+    // Looming shadowy Staff silhouettes appearing far down the aisle!
+    const appear = clamp((wave - 0.65) / 0.35);
+    ctx.save(); ctx.globalAlpha = appear;
+    drawStaff(W / 2 - 48, 560, 0.75, { variant: "tall", mode: "stand", redRim: 0.9, headTilt: 0.32 });
+    drawStaff(W / 2 + 54, 590, 0.62, { variant: "squat", mode: "stand", redRim: 0.9, headTilt: -0.22 });
+    ctx.restore();
+  }
+
+  // Impact white flash on final breaker shutoff
+  if (p > 0.50 && p < 0.56) {
+    ctx.fillStyle = `rgba(255,255,255,${(1 - (p - 0.50) / 0.06) * 0.85})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+// ---------- SCENE 7: FULL SIDE-SCROLLING SPRINT CHASE ----------
+function renderS7Chase(st, dur, t) {
+  const p = clamp(st / dur);
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, "#050711"); bg.addColorStop(0.6, "#101424"); bg.addColorStop(1, "#070912");
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+  // Dynamic camera shake
+  const shx = 4 * Math.sin(t * 48), shy = 3.5 * Math.cos(t * 53);
+  ctx.save(); ctx.translate(shx, shy);
+
+  // Far parallax dark warehouse racks + flashing red beacons
+  const farOff = (t * 280) % 240;
+  for (let x = -farOff; x < W + 240; x += 240) {
+    ctx.fillStyle = "#141B2D"; ctx.fillRect(x, 120, 155, 760);
+    ctx.fillStyle = "#2A121C"; ctx.fillRect(x + 12, 260, 130, 10); ctx.fillRect(x + 12, 460, 130, 10);
+    // Flashing emergency beacon
+    if (Math.floor(t * 4) % 2 === 0) {
+      const rg = ctx.createRadialGradient(x + 76, 155, 4, x + 76, 155, 95);
+      rg.addColorStop(0, "rgba(255,46,67,0.55)"); rg.addColorStop(1, "rgba(255,46,67,0)");
+      ctx.fillStyle = rg; ctx.beginPath(); ctx.arc(x + 76, 155, 95, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+
+  // Floor scrolling concrete
+  ctx.fillStyle = "#262D42"; ctx.fillRect(-20, 880, W + 40, H - 860);
+  ctx.strokeStyle = "rgba(255,255,255,0.12)"; ctx.lineWidth = 3;
+  const flOff = (t * 680) % 120;
+  for (let x = -flOff; x < W + 120; x += 120) {
+    ctx.beginPath(); ctx.moveTo(x, 880); ctx.lineTo(x - 60, H); ctx.stroke();
+  }
+
+  // Mid-ground rushing fallen cardboard boxes & display obstacles!
+  const obsOff = (t * 680) % 520;
+  ctx.fillStyle = "#6E4B2B"; ctx.strokeStyle = "#0F131E"; ctx.lineWidth = 3;
+  ctx.fillRect(W - obsOff + 80, 825, 78, 56); ctx.strokeRect(W - obsOff + 80, 825, 78, 56);
+
+  // Dust puffs kicking up behind hero & monster feet!
+  for (let i = 0; i < 6; i++) {
+    const dx = ((t * 520 + i * 110) % 420);
+    ctx.fillStyle = `rgba(180,195,220,${(1 - dx / 420) * 0.25})`;
+    ctx.beginPath(); ctx.arc(410 - dx, 872 - (dx / 420) * 28, 12 + (dx / 420) * 24, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // TOWERING MONSTER STAFF pursuing with red motion-smear afterimages!
+  const monX = lerp(120, 215, Math.sin(p * Math.PI * 0.85));
+  ctx.save(); ctx.globalAlpha = 0.26;
+  drawStaff(monX - 42, 650, 1.52, { variant: "tall", mode: "hunt", phase: t * 14 - 0.5, headTilt: 0.35, redRim: 1, facing: 1 });
+  ctx.restore();
+  drawStaff(monX, 650, 1.52, { variant: "tall", mode: "hunt", phase: t * 14, headTilt: 0.28 + Math.sin(t * 22) * 0.12, redRim: 0.95, facing: 1 });
+
+  // SPRINTING HERO holding volumetric flashlight cone ahead!
+  const vault = Math.abs(Math.sin(t * 7)) * 18;
+  drawHero(430, 790 - vault, 1.48, { mode: "sprint", phase: t * 15.5, facing: 1, flashlight: true, t });
+
+  // Speed streaks across edges
+  ctx.strokeStyle = "rgba(255,255,255,0.22)"; ctx.lineWidth = 3;
+  for (let i = 0; i < 10; i++) {
+    const sx = W - ((t * 1600 + i * 210) % (W + 240));
+    const sy = 150 + i * 95;
+    ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx + 110, sy); ctx.stroke();
+  }
+  ctx.restore();
+
+  drawBadge(34, 48, 345, 52, [["\"STORE IS NOW CLOSED.\"", "#FF5E6C", 18]], "#FF2E43");
+}
+
+// ---------- SCENE 8: DAWN SNAP-ON + INFINITE FRACTAL ZOOM-OUT ----------
+function renderS8Dawn(st, dur, t) {
+  const p = clamp(st / dur);
+  if (p < 0.36) {
+    // Blinding warm-white fluorescent domino snap back ON!
+    const snap = 1 - easeOutCubic(p / 0.36);
+    drawInfiniteWarehouse(t, 0.2, snap * 0.85, 0, false);
+    // Staff calmly turns around ignoring hero!
+    drawStaff(W / 2 - 20, 625, 1.25, { variant: "tall", mode: "walk", phase: t * 3.5, headTilt: 0, facing: -1 });
+    drawBadge(34, 48, 330, 52, [["STATE: PASSIVE (DAY)", "#34E5B8", 18]], "#34E5B8");
+  } else {
+    // INSANE INFINITE FRACTAL CHECKERBOARD ZOOM-OUT!
+    const zp = (p - 0.36) / 0.64;
+    const scale = Math.pow(0.14, zp); // Continuous rocket pull-back!
+    ctx.fillStyle = "#162C59"; ctx.fillRect(0, 0, W, H);
+
+    ctx.save();
+    ctx.translate(W / 2, H * 0.45);
+    const tileSz = 120 * Math.max(0.18, scale * 2.8);
+    const cols = Math.ceil(W / tileSz) + 3, rows = Math.ceil(H / tileSz) + 3;
+    for (let r = -rows; r <= rows; r++) {
+      for (let c = -cols; c <= cols; c++) {
+        const tx = c * tileSz, ty = r * tileSz;
+        const alt = (c + r) % 2 === 0;
+        ctx.fillStyle = alt ? "#1B4A99" : "#2558B0";
+        ctx.fillRect(tx - tileSz / 2, ty - tileSz / 2, tileSz - 2, tileSz - 2);
+        // Tiny glowing fluorescent light grid dot inside every tile!
+        ctx.fillStyle = "rgba(255,244,185,0.85)";
+        ctx.fillRect(tx - tileSz * 0.3, ty - tileSz * 0.08, tileSz * 0.6, Math.max(2, tileSz * 0.14));
+      }
+    }
+    ctx.restore();
+
+    // Infinite radial horizon haze
+    const hg = ctx.createRadialGradient(W / 2, H * 0.45, 20, W / 2, H * 0.45, 520);
+    hg.addColorStop(0, "rgba(255,246,195,0.18)"); hg.addColorStop(1, "rgba(8,14,28,0.85)");
+    ctx.fillStyle = hg; ctx.fillRect(0, 0, W, H);
+
+    // Lone tiny pulsing dot + endlessly spinning yellow arrow!
+    ctx.fillStyle = "#FF3B4E";
+    ctx.beginPath(); ctx.arc(W / 2, H * 0.45, 6 + 3 * Math.sin(t * 8), 0, Math.PI * 2); ctx.fill();
+    ctx.save(); ctx.translate(W / 2, H * 0.45); ctx.rotate(t * 2.4);
+    ctx.strokeStyle = "#F7C927"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(0, 0, 26, -0.8, 0.8); ctx.stroke();
+    ctx.restore();
+
+    drawBadge(34, 48, 360, 74, [
+      ["STRUCTURE: INFINITE GRID", "#F7C927", 18],
+      ["WALLS DETECTED: 0", "#FF5E6C", 18]
+    ], "#F7C927");
+  }
+}
+
+// ---------- SCENE 9: INCIDENT 3008-1 — THE 10-SECOND RAINY TWIST ----------
+function renderS9Escape(st, dur, t) {
+  const p = clamp(st / dur);
+  if (p < 0.28) {
+    // Sprinting straight through rare radiant green EXIT door!
+    drawInfiniteWarehouse(t, t * 2.2, 0.92, 0.4, false);
+    const ep = p / 0.28;
+    const dw = lerp(120, 380, ep), dh = lerp(220, 740, ep);
+    ctx.fillStyle = "#48FF9E"; ctx.shadowColor = "#34E5B8"; ctx.shadowBlur = 45;
+    ctx.fillRect(W / 2 - dw / 2, H * 0.46 - dh / 2, dw, dh);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#08281A"; ctx.font = "900 42px monospace"; ctx.textAlign = "center";
+    ctx.fillText("EXIT", W / 2, H * 0.46 - dh / 2 + 54); ctx.textAlign = "left";
+    drawHero(W / 2, 820, lerp(1.2, 1.5, ep), { mode: "sprint", phase: t * 14, facing: 1, t });
+  } else {
+    // RAINY PARKING LOT BOOKEND (mirrors Scene 1!) + 10-SECOND TWIST!
+    const rp = (p - 0.28) / 0.72;
+    const sky = ctx.createLinearGradient(0, 0, 0, 620);
+    sky.addColorStop(0, "#070E1E"); sky.addColorStop(1, "#1C2E4F");
+    ctx.fillStyle = sky; ctx.fillRect(0, 0, W, 620);
+
+    // Storefront behind hero (exact visual bookend of Scene 1!)
+    ctx.fillStyle = "#10397E"; ctx.fillRect(0, 290, W, 560);
+    ctx.fillStyle = "#F7C927"; ctx.fillRect(0, 314, W, 16);
+    ctx.beginPath(); ctx.roundRect(140, 368, 440, 128, 12); ctx.fill();
+    ctx.fillStyle = "#10397E"; ctx.font = "900 54px 'DejaVu Sans', sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("FURNITURE", W / 2, 434);
+    ctx.font = "bold 28px monospace";
+    ctx.fillText("OPEN 24 HRS  •  EXIT", W / 2, 474);
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#141B29"; ctx.fillRect(0, 845, W, H - 845);
+
+    // Glass doorway slides OPEN as timer hits 00:10!!
+    const sec = Math.min(10, Math.floor(rp * 13.5));
+    const doorOpen = sec >= 8 ? easeOutCubic((rp - 0.56) / 0.16) : 0;
+    const dw = 220, dh = 230, dx = (W - dw) / 2, dy = 615;
+    if (doorOpen > 0.02) {
+      const ig = ctx.createLinearGradient(0, dy, 0, dy + dh + 180);
+      ig.addColorStop(0, "#FFF6CE"); ig.addColorStop(0.55, "#FFE07D"); ig.addColorStop(1, "rgba(255,215,90,0)");
+      ctx.fillStyle = ig;
+      ctx.beginPath(); ctx.moveTo(dx, dy); ctx.lineTo(dx + dw, dy); ctx.lineTo(dx + dw + 130, H); ctx.lineTo(dx - 130, H); ctx.closePath(); ctx.fill();
+      // Blank-faced Staff silhouette steps straight OUT into the rain!
+      const stepOut = clamp((rp - 0.62) / 0.25);
+      drawStaff(W / 2, lerp(725, 765, stepOut), lerp(0.88, 1.32, stepOut), {
+        variant: "tall", mode: "stand", redRim: 0.75 * stepOut,
+        headTilt: stepOut > 0.35 ? 0.68 : 0
+      });
+    }
+    // Sliding glass panels
+    ctx.fillStyle = "rgba(110,165,220,0.4)"; ctx.strokeStyle = "#243044"; ctx.lineWidth = 4;
+    const sl = doorOpen * 95;
+    ctx.fillRect(dx - sl, dy, dw / 2, dh); ctx.strokeRect(dx - sl, dy, dw / 2, dh);
+    ctx.fillRect(dx + dw / 2 + sl, dy, dw / 2, dh); ctx.strokeRect(dx + dw / 2 + sl, dy, dw / 2, dh);
+
+    // Exhausted hero kneeling in the foreground rain
+    drawHero(230, 915, 1.48, { mode: "kneel", t });
+    drawRain(t, 1.25);
+
+    // Incident 3008-1 10-second timer!
+    drawBadge(34, 48, 340, 74, [
+      ["INCIDENT 3008-1 LOG", "#CBE0FF", 17],
+      [`ELAPSED: 00:${sec.toString().padStart(2, "0")}`, sec >= 9 ? "#FF3B4E" : "#34E5B8", 24]
+    ], sec >= 9 ? "#FF2E43" : "#34E5B8");
+
+    // Final haunting cut-to-black & whisper subtitle!
+    if (rp > 0.86) {
+      const fp = clamp((rp - 0.86) / 0.08);
+      ctx.fillStyle = `rgba(0,0,0,${fp})`; ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = `rgba(255,58,76,${fp})`;
+      ctx.font = "900 34px monospace"; ctx.textAlign = "center";
+      ctx.fillText("PLEASE EXIT THE BUILDING.", W / 2, H * 0.50);
+      ctx.textAlign = "left";
+    }
+  }
+}
+
+// ---------- WORD-SYNCED KINETIC CAPTIONS ----------
+function buildChunks(words) {
+  const out = []; let cur = [];
+  for (const w of words) {
+    const item = { word: w.word.trim(), start: w.start + AUDIO_OFFSET, end: w.end + AUDIO_OFFSET };
+    if (!item.word) continue;
+    if (cur.length) {
+      const gap = item.start - cur[cur.length - 1].end;
+      const len = cur.reduce((a, b) => a + b.word.length + 1, 0) + item.word.length;
+      if (cur.length >= 3 || len > 19 || gap > 0.25) { out.push(cur); cur = []; }
+    }
+    cur.push(item);
+  }
+  if (cur.length) out.push(cur);
+  return out.map((ws, i) => {
+    const endT = i + 1 < out.length ? Math.min(out[i + 1][0].start, ws[ws.length - 1].end + 0.26) : ws[ws.length - 1].end + 0.55;
+    return { start: ws[0].start - 0.04, end: endT, words: ws };
+  });
+}
+
+function drawCaptions(t, accentHex) {
+  const ch = CHUNKS.find(c => t >= c.start && t <= c.end);
+  if (!ch) return;
+  let act = 0;
+  for (let i = 0; i < ch.words.length; i++) if (t >= ch.words[i].start - 0.02) act = i;
+
+  const yBase = H * 0.855;
+  ctx.textBaseline = "middle";
+  const fN = "900 42px 'DejaVu Sans', sans-serif";
+  const fA = "900 50px 'DejaVu Sans', sans-serif";
+  const gap = 15;
+  const parts = ch.words.map((w, i) => {
+    const txt = w.word.toUpperCase();
+    ctx.font = (i === act) ? fA : fN;
+    return { txt, w: ctx.measureText(txt).width, isAct: i === act, dt: t - w.start };
+  });
+  const totalW = parts.reduce((a, b) => a + b.w, 0) + gap * (parts.length - 1);
+  const lines = totalW <= W - 78 || parts.length <= 1
+    ? [parts]
+    : [parts.slice(0, Math.ceil(parts.length / 2)), parts.slice(Math.ceil(parts.length / 2))];
+
+  lines.forEach((line, li) => {
+    const lw = line.reduce((a, b) => a + b.w, 0) + gap * (line.length - 1);
+    let x = (W - lw) / 2;
+    const ly = yBase + (li - (lines.length - 1) / 2) * 58;
+    for (const p of line) {
+      let yOff = 0;
+      if (p.isAct && p.dt >= 0 && p.dt < 0.14) yOff = -11 * Math.sin((p.dt / 0.14) * Math.PI);
+      ctx.font = p.isAct ? fA : fN;
+      ctx.lineWidth = 10; ctx.lineJoin = "round";
+      ctx.strokeStyle = "#05070E";
+      ctx.strokeText(p.txt, x, ly + yOff);
+      ctx.fillStyle = p.isAct ? accentHex : "#FFFFFF";
+      ctx.fillText(p.txt, x, ly + yOff);
+      x += p.w + gap;
+    }
+  });
+}
+
+window.initAnimation = function(meta) {
+  TOTAL_S = meta.video_duration_s;
+  SCENES = meta.scenes.map((s, i) => ({
+    ...s,
+    t0: i === 0 ? 0 : s.start + AUDIO_OFFSET,
+    t1: i === meta.scenes.length - 1 ? meta.video_duration_s : s.end + AUDIO_OFFSET,
+  }));
+  CHUNKS = buildChunks(meta.words);
+  return true;
+};
+
+window.renderFrame = function(t) {
+  const sc = SCENES.find(s => t >= s.t0 && t < s.t1) || SCENES[SCENES.length - 1];
+  const st = Math.max(0, t - sc.t0);
+  const dur = Math.max(0.01, sc.t1 - sc.t0);
+  const fi = Math.floor(t * 30);
+
+  let accent = "#F7C927";
+  switch (sc.id) {
+    case "s1_entrance": renderS1Entrance(st, dur, t); break;
+    case "s2_vanish": renderS2Vanish(st, dur, t); accent = "#FF5E6C"; break;
+    case "s3_aisle": renderS3Aisle(st, dur, t); break;
+    case "s4_staff": renderS4Staff(st, dur, t); break;
+    case "s5_fort": renderS5Fort(st, dur, t); accent = "#FFD670"; break;
+    case "s6_lights_out": renderS6LightsOut(st, dur, t); accent = "#FF3B4E"; break;
+    case "s7_chase": renderS7Chase(st, dur, t); accent = "#FF3B4E"; break;
+    case "s8_dawn": renderS8Dawn(st, dur, t); accent = "#34E5B8"; break;
+    case "s9_escape": renderS9Escape(st, dur, t); accent = "#FF3B4E"; break;
+  }
+
+  // Smooth dip-flash transitions
+  if (st < 0.14 && sc.id !== "s1_entrance") {
+    const tp = 1 - st / 0.14;
+    ctx.fillStyle = (sc.id === "s6_lights_out" || sc.id === "s7_chase")
+      ? `rgba(255,48,65,${tp * 0.35})`
+      : `rgba(0,0,0,${tp * 0.55})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+  drawVignette(0.45);
+  drawFilmGrain(fi, 0.04);
+  if (t < 0.25) {
+    ctx.fillStyle = `rgba(0,0,0,${1 - t / 0.25})`; ctx.fillRect(0, 0, W, H);
+  }
+  drawCaptions(t, accent);
+};
+</script>
+</body>
+</html>
